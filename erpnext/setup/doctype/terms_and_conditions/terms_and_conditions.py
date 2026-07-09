@@ -40,7 +40,9 @@ def get_terms_and_conditions(template_name, doc):
 	if isinstance(doc, str):
 		doc = json.loads(doc)
 
-	terms = frappe.get_cached_value("Terms and Conditions", template_name, "terms")
+	tnc_doc = frappe.get_cached_doc("Terms and Conditions", template_name)
+	tnc_doc.check_permission()
+	terms = tnc_doc.terms
 
 	if not terms:
 		return
