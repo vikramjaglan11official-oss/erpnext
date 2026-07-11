@@ -2,12 +2,22 @@
 # For license information, please see license.txt
 
 import inspect
+from typing import TYPE_CHECKING
 
 import frappe
 from frappe import _, qb
 from frappe.desk.form.linked_with import get_child_tables_of_doctypes
 from frappe.model.document import Document
+from frappe.utils.background_jobs import is_job_enqueued
 from frappe.utils.data import comma_and
+
+if TYPE_CHECKING:
+	from erpnext.accounts.doctype.journal_entry.journal_entry import JournalEntry
+	from erpnext.accounts.doctype.payment_entry.payment_entry import PaymentEntry
+	from erpnext.accounts.doctype.purchase_invoice.purchase_invoice import PurchaseInvoice
+	from erpnext.accounts.doctype.sales_invoice.sales_invoice import SalesInvoice
+	from erpnext.controllers.accounts_controller import AccountsController
+	from erpnext.stock.doctype.purchase_receipt.purchase_receipt import PurchaseReceipt
 
 
 class RepostAccountingLedger(Document):
@@ -26,6 +36,9 @@ class RepostAccountingLedger(Document):
 		amended_from: DF.Link | None
 		company: DF.Link | None
 		delete_cancelled_entries: DF.Check
+		error_log: DF.Code | None
+		scheduled_job: DF.Link | None
+		status: DF.Literal["Pending", "Queued", "In Progress", "Completed", "Failed", "Cancelled"]
 		vouchers: DF.Table[RepostAccountingLedgerItems]
 	# end: auto-generated types
 
@@ -71,8 +84,33 @@ class RepostAccountingLedger(Document):
 						frappe.throw(_("Cannot Resubmit Ledger entries for vouchers in Closed fiscal year."))
 
 	def validate_vouchers(self):
-		if self.vouchers:
-			validate_docs_for_voucher_types([x.voucher_type for x in self.vouchers])
+		if not self.vouchers:
+			frappe.throw(_("Add atleast one voucher to repost."))
+
+		validate_docs_for_voucher_types([x.voucher_type for x in self.vouchers])
+
+	def validate_parallel_voucher_reposting(self):
+		vouchers = [(d.voucher_type, d.voucher_no) for d in self.vouchers]
+
+		RPL = frappe.qb.DocType("Repost Accounting Ledger")
+		RPLI = frappe.qb.DocType("Repost Accounting Ledger Items")
+
+		in_progress_vouchers = set(
+			(
+				qb.from_(RPLI)
+				.join(RPL)
+				.on(RPLI.parent == RPL.name)
+				.select(RPLI.voucher_type, RPLI.voucher_no)
+				.where((RPL.docstatus == 1) & (RPL.status == "In Progress"))
+			).run()
+		)
+
+		for d in vouchers:
+			if d in in_progress_vouchers:
+				frappe.throw(_("Some of the vouchers are being reposted."))
+
+	def on_discard(self):
+		self.db_set("status", "Cancelled")
 
 	def get_existing_ledger_entries(self):
 		vouchers = [x.voucher_no for x in self.vouchers]
@@ -136,81 +174,151 @@ class RepostAccountingLedger(Document):
 
 		return rendered_page
 
-	def on_submit(self):
+	def before_submit(self):
+		frappe.msgprint(_("Press 'Start Reposting' to begin."), alert=True, indicator="blue")
+
+	def before_cancel(self):
+		self.check_ral_is_cancellable()
+
+	def check_ral_is_cancellable(self):
+		if len(self.vouchers) <= 5 and self.status == "In Progress":
+			frappe.throw(_("Document can't be cancelled as reposting is still in progress."))
+
+		if len(self.vouchers) > 5 and self.scheduled_job and is_job_enqueued(self.scheduled_job):
+			frappe.throw(_("Document can't be cancelled as reposting is still in progress in background."))
+
+	@frappe.whitelist()
+	def start_repost(self):
+		if self.docstatus != 1:
+			frappe.throw(_("Reposting can be started only for submitted document."))
+
+		self.check_permission("write")
+		self.db_set("status", "Queued")
+
 		if len(self.vouchers) > 5:
-			job_name = "repost_accounting_ledger_" + self.name
+			job_id = frappe.generate_hash()
 			frappe.enqueue(
-				method="erpnext.accounts.doctype.repost_accounting_ledger.repost_accounting_ledger.start_repost",
-				account_repost_doc=self.name,
+				method="erpnext.accounts.doctype.repost_accounting_ledger.repost_accounting_ledger.repost",
+				repost_doc_name=self.name,
 				is_async=True,
-				job_name=job_name,
+				job_name=f"repost_accounting_ledger_{self.name}",
+				job_id=job_id,
 				enqueue_after_commit=True,
 			)
-			frappe.msgprint(_("Repost has started in the background"))
+			self.db_set("scheduled_job", job_id)
+			frappe.msgprint(_("Repost has started in the background"), alert=True, indicator="blue")
 		else:
-			start_repost(self.name)
+			repost(self.name)
 
 
-@frappe.whitelist()
-def start_repost(account_repost_doc: str | None = None) -> None:
+def repost(repost_doc_name: str):
+	from erpnext.accounts.utils import _delete_accounting_ledger_entries, _delete_adv_pl_entries
+
+	repost_doc = None
+	try:
+		frappe.flags.through_repost_accounting_ledger = True
+		if not frappe.db.exists("Repost Accounting Ledger", repost_doc_name):
+			return
+
+		repost_doc = frappe.get_doc("Repost Accounting Ledger", repost_doc_name)
+
+		if repost_doc.docstatus != 1 or repost_doc.status in ["In Progress", "Completed", "Cancelled"]:
+			repost_doc.db_set("status", "Pending")
+			return
+
+		# Validate if any parallel reposting is ongoing for the vouchers in other repost accounting ledger doc.
+		repost_doc.validate_parallel_voucher_reposting()
+
+		repost_doc.db_set("status", "In Progress")
+
+		# Prevent repost on invoices with deferred accounting
+		repost_doc.validate_for_deferred_accounting()
+
+		for x in repost_doc.vouchers:
+			doc = frappe.get_doc(x.voucher_type, x.voucher_no)
+
+			if repost_doc.delete_cancelled_entries:
+				_delete_accounting_ledger_entries(doc.doctype, doc.name)
+				_delete_adv_pl_entries(doc.doctype, doc.name)
+
+			_repost_vouchers(doc, repost_doc.delete_cancelled_entries)
+
+		repost_doc.db_set({"status": "Completed", "error_log": ""})
+	except Exception:
+		if frappe.in_test:
+			# Don't silently fail in tests,
+			# there is no reason for reposts to fail in CI
+			raise
+
+		frappe.db.rollback()
+		traceback = frappe.get_traceback(with_context=True)
+
+		frappe.log_error(
+			title=_("Unable to Repost Accounting Ledger"),
+			reference_doctype=repost_doc.doctype if repost_doc else None,
+			reference_name=repost_doc.name if repost_doc else None,
+		)
+
+		if repost_doc:
+			repost_doc.db_set({"status": "Failed", "error_log": traceback})
+
+
+def _repost_vouchers(doc: AccountsController, delete_cancelled_entries: bool | int | None):
+	if doc.doctype in ["Sales Invoice", "Purchase Invoice"]:
+		_repost_invoices(doc, delete_cancelled_entries)
+
+	elif doc.doctype == "Purchase Receipt":
+		_repost_purchase_receipt(doc, delete_cancelled_entries)
+
+	elif doc.doctype in ["Payment Entry", "Journal Entry"]:
+		_repost_pe_je(doc, delete_cancelled_entries)
+
+	elif doc.doctype in frappe.get_hooks("repost_allowed_doctypes"):
+		_repost_allowed_hook_doctypes(doc, delete_cancelled_entries)
+
+
+def _repost_invoices(
+	invoice_doc: SalesInvoice | PurchaseInvoice, delete_cancelled_entries: bool | int | None
+):
+	if not delete_cancelled_entries:
+		invoice_doc.docstatus = 2
+		invoice_doc.make_gl_entries_on_cancel(from_repost=True)
+
+	invoice_doc.docstatus = 1
+	if invoice_doc.doctype == "Sales Invoice":
+		invoice_doc.force_set_against_income_account()
+	else:
+		invoice_doc.force_set_against_expense_account()
+	invoice_doc.make_gl_entries()
+
+
+def _repost_purchase_receipt(receipt_doc: PurchaseReceipt, delete_cancelled_entries: bool | int | None):
+	if not delete_cancelled_entries:
+		receipt_doc.docstatus = 2
+		receipt_doc.make_gl_entries_on_cancel(from_repost=True)
+
+	receipt_doc.docstatus = 1
+	receipt_doc.make_gl_entries(from_repost=True)
+
+
+def _repost_pe_je(entry_doc: PaymentEntry | JournalEntry, delete_cancelled_entries: bool | int | None):
+	if not delete_cancelled_entries:
+		entry_doc.make_gl_entries(cancel=1)
+	entry_doc.make_gl_entries()
+
+
+def _repost_allowed_hook_doctypes(
+	repost_doc: AccountsController, delete_cancelled_entries: bool | int | None
+):
 	from erpnext.accounts.general_ledger import make_reverse_gl_entries
 
-	frappe.flags.through_repost_accounting_ledger = True
-	if account_repost_doc:
-		repost_doc = frappe.get_doc("Repost Accounting Ledger", account_repost_doc)
-		repost_doc.check_permission("write")
-
-		if repost_doc.docstatus == 1:
-			# Prevent repost on invoices with deferred accounting
-			repost_doc.validate_for_deferred_accounting()
-
-			for x in repost_doc.vouchers:
-				doc = frappe.get_doc(x.voucher_type, x.voucher_no)
-
-				if repost_doc.delete_cancelled_entries:
-					frappe.db.delete(
-						"GL Entry", filters={"voucher_type": doc.doctype, "voucher_no": doc.name}
-					)
-					frappe.db.delete(
-						"Payment Ledger Entry", filters={"voucher_type": doc.doctype, "voucher_no": doc.name}
-					)
-					frappe.db.delete(
-						"Advance Payment Ledger Entry",
-						filters={"voucher_type": doc.doctype, "voucher_no": doc.name},
-					)
-
-				if doc.doctype in ["Sales Invoice", "Purchase Invoice"]:
-					if not repost_doc.delete_cancelled_entries:
-						doc.docstatus = 2
-						doc.make_gl_entries_on_cancel(from_repost=True)
-
-					doc.docstatus = 1
-					if doc.doctype == "Sales Invoice":
-						doc.force_set_against_income_account()
-					else:
-						doc.force_set_against_expense_account()
-					doc.make_gl_entries()
-
-				elif doc.doctype == "Purchase Receipt":
-					if not repost_doc.delete_cancelled_entries:
-						doc.docstatus = 2
-						doc.make_gl_entries_on_cancel(from_repost=True)
-
-					doc.docstatus = 1
-					doc.make_gl_entries(from_repost=True)
-
-				elif doc.doctype in ["Payment Entry", "Journal Entry", "Expense Claim"]:
-					if not repost_doc.delete_cancelled_entries:
-						doc.make_gl_entries(1)
-					doc.make_gl_entries()
-				elif doc.doctype in frappe.get_hooks("repost_allowed_doctypes"):
-					if hasattr(doc, "make_gl_entries") and callable(doc.make_gl_entries):
-						if not repost_doc.delete_cancelled_entries:
-							if "cancel" in inspect.getfullargspec(doc.make_gl_entries):
-								doc.make_gl_entries(cancel=1)
-							else:
-								make_reverse_gl_entries(voucher_type=doc.doctype, voucher_no=doc.name)
-						doc.make_gl_entries()
+	if hasattr(repost_doc, "make_gl_entries") and callable(repost_doc.make_gl_entries):
+		if not delete_cancelled_entries:
+			if "cancel" in inspect.getfullargspec(repost_doc.make_gl_entries).args:
+				repost_doc.make_gl_entries(cancel=1)
+			else:
+				make_reverse_gl_entries(voucher_type=repost_doc.doctype, voucher_no=repost_doc.name)
+		repost_doc.make_gl_entries()
 
 
 def get_allowed_types_from_settings(child_doc: bool = False):
