@@ -7,11 +7,17 @@ import sys
 from unittest.mock import MagicMock, patch
 
 import frappe
-from frappe.utils import add_days, nowdate
+from frappe.utils import add_days, flt, nowdate
 
 from erpnext.accounts.doctype.payment_entry.payment_entry import get_payment_entry
-from erpnext.accounts.doctype.payment_entry.test_payment_entry import create_payment_terms_template
-from erpnext.accounts.doctype.payment_request.payment_request import make_payment_request
+from erpnext.accounts.doctype.payment_entry.test_payment_entry import (
+	create_payment_entry,
+	create_payment_terms_template,
+)
+from erpnext.accounts.doctype.payment_request.payment_request import (
+	make_payment_request,
+	update_payment_requests_as_per_pe_references,
+)
 from erpnext.accounts.doctype.purchase_invoice.test_purchase_invoice import make_purchase_invoice
 from erpnext.accounts.doctype.sales_invoice.test_sales_invoice import create_sales_invoice
 from erpnext.buying.doctype.purchase_order.test_purchase_order import create_purchase_order
@@ -227,7 +233,6 @@ class TestPaymentRequest(ERPNextTestSuite):
 			supplier="_Test Supplier USD",
 			debit_to="_Test Payable USD - _TC",
 			currency="USD",
-			conversion_rate=50,
 		)
 
 		pr = make_payment_request(
@@ -242,7 +247,14 @@ class TestPaymentRequest(ERPNextTestSuite):
 			return_doc=1,
 		)
 
-		pr.create_payment_entry()
+		# PR outstanding is in the party account currency (USD), so the PE's
+		# source exchange rate must match the invoice conversion rate (1)
+		pe = pr.create_payment_entry(submit=False)
+		pe.source_exchange_rate = 1
+		pe.target_exchange_rate = 1
+		pe.set_amounts()
+		pe.insert(ignore_permissions=True)
+		pe.submit()
 		pr.load_from_db()
 
 		self.assertEqual(pr.status, "Paid")
@@ -252,7 +264,6 @@ class TestPaymentRequest(ERPNextTestSuite):
 			supplier="_Test Supplier USD",
 			debit_to="_Test Payable USD - _TC",
 			currency="USD",
-			conversion_rate=50,
 		)
 
 		pr = make_payment_request(
@@ -269,7 +280,12 @@ class TestPaymentRequest(ERPNextTestSuite):
 		pr.grand_total = pr.grand_total / 2
 
 		pr.submit()
-		pr.create_payment_entry()
+		pe = pr.create_payment_entry(submit=False)
+		pe.source_exchange_rate = 1
+		pe.target_exchange_rate = 1
+		pe.set_amounts()
+		pe.insert(ignore_permissions=True)
+		pe.submit()
 
 		purchase_invoice.load_from_db()
 		self.assertEqual(purchase_invoice.status, "Partly Paid")
@@ -287,7 +303,12 @@ class TestPaymentRequest(ERPNextTestSuite):
 
 		pr.save()
 		pr.submit()
-		pr.create_payment_entry()
+		pe = pr.create_payment_entry(submit=False)
+		pe.source_exchange_rate = 1
+		pe.target_exchange_rate = 1
+		pe.set_amounts()
+		pe.insert(ignore_permissions=True)
+		pe.submit()
 
 		purchase_invoice.load_from_db()
 		self.assertEqual(purchase_invoice.status, "Paid")
@@ -319,7 +340,6 @@ class TestPaymentRequest(ERPNextTestSuite):
 			customer="_Test Customer USD",
 			debit_to="_Test Receivable USD - _TC",
 			currency="USD",
-			conversion_rate=50,
 		)
 
 		pr = make_payment_request(
@@ -333,17 +353,18 @@ class TestPaymentRequest(ERPNextTestSuite):
 		)
 
 		pe = pr.create_payment_entry(submit=False)
-		pe.source_exchange_rate = 50
-		pe.target_exchange_rate = 50
+		pe.source_exchange_rate = 1
+		pe.target_exchange_rate = 1
 		pe.set_amounts()
 		pe.insert(ignore_permissions=True)
 		pe.submit()
 
+		expected_amount = si_usd.grand_total
 		expected_gle = dict(
 			(d[0], d)
 			for d in [
-				["_Test Receivable USD - _TC", 0, 5000, si_usd.name],
-				[pr.payment_account, 5000.0, 0, None],
+				["_Test Receivable USD - _TC", 0, expected_amount, si_usd.name],
+				[pr.payment_account, expected_amount, 0, None],
 			]
 		)
 
@@ -367,7 +388,6 @@ class TestPaymentRequest(ERPNextTestSuite):
 			customer="_Test Customer USD",
 			debit_to="_Test Receivable USD - _TC",
 			currency="USD",
-			conversion_rate=50,
 		)
 
 		pr = make_payment_request(
@@ -380,7 +400,12 @@ class TestPaymentRequest(ERPNextTestSuite):
 			return_doc=1,
 		)
 
-		pe = pr.create_payment_entry()
+		pe = pr.create_payment_entry(submit=False)
+		pe.source_exchange_rate = 1
+		pe.target_exchange_rate = 1
+		pe.set_amounts()
+		pe.insert(ignore_permissions=True)
+		pe.submit()
 		pr.load_from_db()
 
 		self.assertEqual(pr.status, "Paid")
@@ -1000,6 +1025,32 @@ class TestPaymentRequest(ERPNextTestSuite):
 				return_doc=True,
 				schedules=schedules,
 			)
+
+	def create_data(self):
+		# Reuse the bootstrap "_Test Customer" (Debtors - _TC, INR) so that the
+		# Payment Request's outstanding amount is tracked in company currency
+		so = make_sales_order(customer="_Test Customer", currency="USD", qty=10, rate=100)
+		pr = make_payment_request(dt="Sales Order", dn=so.name, mute_email=1, return_doc=True)
+
+		# Manually set grand_total for partial payment test scenario
+		pr.grand_total = 100
+		pr.save().submit()
+		pe = create_payment_entry(paid_amount=100, paid_from="_Test Bank USD - _TC", save=True, submit=True)
+
+		# Manually add references in Payment Entry
+		references = [frappe._dict({"payment_request": pr.name, "allocated_amount": 100, "parent": pe.name})]
+
+		return pr, pe, references
+
+	@ERPNextTestSuite.change_settings("Accounts Settings", {"fetch_payment_schedule_in_payment_request": 0})
+	def test_exchange_rate_applied(self):
+		pr, pe, references = self.create_data()
+		update_payment_requests_as_per_pe_references(references, cancel=False)
+		pr.reload()
+
+		# Convert grand_total from USD to INR (base currency) to compare with outstanding_amount(INR)
+		grand_total = pr.grand_total * pe.source_exchange_rate
+		self.assertEqual(flt(pr.outstanding_amount), grand_total - pe.base_paid_amount)
 
 
 class TestPaymentRequestV2Gateway(ERPNextTestSuite):
